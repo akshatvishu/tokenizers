@@ -3,12 +3,11 @@
 //! reviewed; the byte-exactness tests are the only guarantee it currently carries.
 //!
 //! x86_64 SIMD classify. Tiered, runtime-detected: AVX-512 VBMI (`vpermb`, native 64-entry) →
-//! SSE4.1/SSSE3 128-bit (`pshufb`, covers ~all x86_64 since 2008, incl. every AVX2 CPU) → scalar.
+//! AVX2 (32-byte vectors) → SSE4.1/SSSE3 (16-byte vectors) → scalar.
 //!
 //! Faithful port of the NEON path (`simd_classify.rs`): same tables (`ATOM_TABLES`), same algorithm
-//! (ASCII fast path → 2-byte group → CJK range → 3-byte peel → tail → MB fixup) — only the lookup
-//! primitive differs per ISA, isolated in the `lut*` helpers and selected by the `x86_body!` macro.
-//! 16 bytes/iter (128-bit lanes); a 256-/512-bit-wide version is a throughput follow-up.
+//! (ASCII fast path → 2-byte group → CJK range → 3-byte peel → tail → MB fixup). The vector width,
+//! lookahead and table lookup vary by ISA; the Unicode rules and scalar fixup are shared.
 //!
 //! UNTESTED at runtime on aarch64 hosts (cross-compiles only). Validate `== classify_scalar` on
 //! x86_64 (SSE4.1 and, if available, AVX-512 VBMI) hardware before trusting it.
@@ -21,20 +20,25 @@ use core::arch::x86_64::*;
 const CJK_TAG: u8 = Atom::Letter as u8;
 const HAN_TAG: u8 = Atom::HanLetter as u8;
 
-/// Runtime dispatch, best-first. (Swap in memchr's cached `AtomicPtr` if `is_x86_feature_detected!`
-/// ever shows up in a profile.)
-#[inline]
-pub fn dispatch(text: &[u8], tags: &mut [u8]) {
-    if std::is_x86_feature_detected!("avx512vbmi")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("avx512vl")
-    {
-        unsafe { classify_avx512(text, tags) } // SAFETY: guarded by the AVX-512 checks
-    } else if std::is_x86_feature_detected!("sse4.1") && std::is_x86_feature_detected!("ssse3") {
-        unsafe { classify_x86_128(text, tags) } // SAFETY: guarded by the SSE4.1/SSSE3 checks
-    } else {
-        classify_scalar(text, tags)
-    }
+type Kernel = unsafe fn(&[u8], &mut [u8]);
+
+pub(super) fn kernel() -> Kernel {
+    static KERNEL: std::sync::LazyLock<Kernel> = std::sync::LazyLock::new(|| {
+        if std::is_x86_feature_detected!("avx512vbmi")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vl")
+        {
+            classify_avx512
+        } else if std::is_x86_feature_detected!("avx2") {
+            classify_avx2
+        } else if std::is_x86_feature_detected!("sse4.1") && std::is_x86_feature_detected!("ssse3")
+        {
+            classify_x86_128
+        } else {
+            classify_scalar
+        }
+    });
+    *KERNEL
 }
 
 #[inline]
@@ -165,130 +169,246 @@ unsafe fn lut256_512(t: *const u8, idx: __m128i) -> __m128i {
     acc
 }
 
-/// Shared classify body — instantiated by each x86 path with its own `$lut128`/`$lut256`. Everything
-/// else (algorithm, other 128-bit ops) is identical. `$text`/`$tags` are passed in (macro hygiene).
+mod narrow {
+    use super::*;
+    pub(super) use core::arch::x86_64::{
+        _mm_and_si128 as and, _mm_andnot_si128 as andnot, _mm_blendv_epi8 as blend,
+        _mm_cmpeq_epi8 as eq, _mm_loadu_si128 as load, _mm_movemask_epi8 as sign_bits,
+        _mm_or_si128 as or, _mm_set1_epi8 as splat, _mm_setzero_si128 as zero,
+        _mm_slli_epi16 as shl16, _mm_srli_epi16 as shr16, _mm_storeu_si128 as store,
+    };
+    pub(super) const LANES: usize = 16;
+    pub(super) const READ_BYTES: usize = 32;
+
+    pub(super) use super::{any, eqb, hmax, hmin, uge, ule};
+
+    #[target_feature(enable = "ssse3,sse4.1")]
+    #[inline]
+    pub(super) unsafe fn lookahead(p: *const u8, v: __m128i) -> (__m128i, __m128i) {
+        let next = load(p.add(16).cast());
+        (_mm_alignr_epi8::<1>(next, v), _mm_alignr_epi8::<2>(next, v))
+    }
+}
+
+mod wide {
+    use super::*;
+    pub(super) use core::arch::x86_64::{
+        _mm256_and_si256 as and, _mm256_andnot_si256 as andnot, _mm256_blendv_epi8 as blend,
+        _mm256_cmpeq_epi8 as eq, _mm256_loadu_si256 as load, _mm256_movemask_epi8 as sign_bits,
+        _mm256_or_si256 as or, _mm256_set1_epi8 as splat, _mm256_setzero_si256 as zero,
+        _mm256_slli_epi16 as shl16, _mm256_srli_epi16 as shr16, _mm256_storeu_si256 as store,
+    };
+    pub(super) const LANES: usize = 32;
+    pub(super) const READ_BYTES: usize = 34;
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) unsafe fn lookahead(p: *const u8, _: __m256i) -> (__m256i, __m256i) {
+        // AVX2 alignr cannot carry across the middle 128-bit lane. The loop guard
+        // reserves two extra bytes so both overlapping loads stay inside the slice.
+        (load(p.add(1).cast()), load(p.add(2).cast()))
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) unsafe fn uge(v: __m256i, limit: u8) -> __m256i {
+        eq(_mm256_max_epu8(v, splat(limit as i8)), v)
+    }
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) unsafe fn ule(v: __m256i, limit: u8) -> __m256i {
+        eq(_mm256_min_epu8(v, splat(limit as i8)), v)
+    }
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) unsafe fn eqb(v: __m256i, b: u8) -> __m256i {
+        eq(v, splat(b as i8))
+    }
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) unsafe fn any(v: __m256i) -> bool {
+        sign_bits(v) != 0
+    }
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) unsafe fn hmin(v: __m256i) -> u8 {
+        super::hmin(_mm_min_epu8(
+            _mm256_castsi256_si128(v),
+            _mm256_extracti128_si256::<1>(v),
+        ))
+    }
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) unsafe fn hmax(v: __m256i) -> u8 {
+        super::hmax(_mm_max_epu8(
+            _mm256_castsi256_si128(v),
+            _mm256_extracti128_si256::<1>(v),
+        ))
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn lookup<const BLOCKS: usize>(
+        idx: __m256i,
+        block: impl Fn(usize) -> *const u8,
+    ) -> __m256i {
+        let low = and(idx, splat(15));
+        let high = and(idx, splat(((BLOCKS - 1) << 4) as i8));
+        let mut result = zero();
+        for j in 0..BLOCKS {
+            // The shuffle operates independently on each 128-bit half.
+            let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(block(j).cast()));
+            let candidate = _mm256_shuffle_epi8(table, low);
+            result = or(result, and(candidate, eq(high, splat((j << 4) as i8))));
+        }
+        result
+    }
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) unsafe fn lut128(lo: &[u8; 64], hi: &[u8; 64], idx: __m256i) -> __m256i {
+        lookup::<8>(idx, |j| {
+            if j < 4 {
+                lo.as_ptr().add(j * 16)
+            } else {
+                hi.as_ptr().add((j - 4) * 16)
+            }
+        })
+    }
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) unsafe fn lut256(table: *const u8, idx: __m256i) -> __m256i {
+        lookup::<16>(idx, |j| table.add(j * 16))
+    }
+}
+
+/// One Unicode classification algorithm for each x86 vector width and lookup implementation.
 macro_rules! x86_body {
-    ($text:ident, $tags:ident, $lut128:path, $lut256:path) => {{
+    ($text:ident, $tags:ident, $lanes:ident, $lut128:path, $lut256:path) => {{
+        use self::$lanes as lane;
         let text: &[u8] = $text;
         let tags: &mut [u8] = $tags;
         let tb = &ATOM_TABLES;
         let n = text.len();
         let mut mb_seen = false;
         let mut i = 0usize;
-        let z = _mm_setzero_si128();
-        let ff = _mm_set1_epi8(0xFFu8 as i8);
-        while i + 32 <= n {
-            let v = _mm_loadu_si128(text.as_ptr().add(i) as *const __m128i);
-            if _mm_movemask_epi8(v) == 0 {
+        let z = lane::zero();
+        let ff = lane::splat(0xFFu8 as i8);
+        while n - i >= lane::READ_BYTES {
+            let v = lane::load(text.as_ptr().add(i).cast());
+            if lane::sign_bits(v) == 0 {
                 let out = $lut128(&tb.ascii_lo, &tb.ascii_hi, v);
-                _mm_storeu_si128(tags.as_mut_ptr().add(i) as *mut __m128i, out);
-                i += 16;
+                lane::store(tags.as_mut_ptr().add(i).cast(), out);
+                i += lane::LANES;
                 continue;
             }
-            let vn = _mm_loadu_si128(text.as_ptr().add(i + 16) as *const __m128i);
-            let b2 = _mm_alignr_epi8::<1>(vn, v);
-            let b3 = _mm_alignr_epi8::<2>(vn, v);
+            let (b2, b3) = lane::lookahead(text.as_ptr().add(i), v);
             let mut out = $lut128(&tb.ascii_lo, &tb.ascii_hi, v);
             let mut res = z;
 
-            let is2 = _mm_cmpeq_epi8(
-                _mm_and_si128(v, _mm_set1_epi8(0xE0u8 as i8)),
-                _mm_set1_epi8(0xC0u8 as i8),
+            let is2 = lane::eq(
+                lane::and(v, lane::splat(0xE0u8 as i8)),
+                lane::splat(0xC0u8 as i8),
             );
-            if any(is2) {
-                let idxg = _mm_or_si128(
-                    _mm_slli_epi16::<6>(_mm_and_si128(v, _mm_set1_epi8(3))),
-                    _mm_and_si128(b2, _mm_set1_epi8(0x3F)),
+            if lane::any(is2) {
+                let idxg = lane::or(
+                    lane::shl16::<6>(lane::and(v, lane::splat(3))),
+                    lane::and(b2, lane::splat(0x3F)),
                 );
-                let minl = hmin(_mm_blendv_epi8(ff, v, is2));
-                let maxl = hmax(_mm_blendv_epi8(z, v, is2));
-                let vsh2 = _mm_and_si128(_mm_srli_epi16::<2>(v), _mm_set1_epi8(0x3F));
-                let mut c2 = _mm_set1_epi8(MB as i8);
+                let minl = lane::hmin(lane::blend(ff, v, is2));
+                let maxl = lane::hmax(lane::blend(z, v, is2));
+                let vsh2 = lane::and(lane::shr16::<2>(v), lane::splat(0x3F));
+                let mut c2 = lane::splat(MB as i8);
                 let mut g = minl >> 2;
                 while g <= (maxl >> 2) {
-                    let gg = _mm_and_si128(is2, _mm_cmpeq_epi8(vsh2, _mm_set1_epi8(g as i8)));
-                    if any(gg) {
+                    let gg = lane::and(is2, lane::eq(vsh2, lane::splat(g as i8)));
+                    if lane::any(gg) {
                         let gt = tb.group_tables[(g & 7) as usize].as_ptr() as *const u8;
-                        c2 = _mm_blendv_epi8(c2, $lut256(gt, idxg), gg);
+                        c2 = lane::blend(c2, $lut256(gt, idxg), gg);
                     }
                     g += 1;
                 }
-                out = _mm_blendv_epi8(out, c2, is2);
+                out = lane::blend(out, c2, is2);
                 res = is2;
             }
 
-            let iscjk = _mm_and_si128(uge(v, 0xE3), ule(v, 0xED));
-            if any(iscjk) {
-                let han = _mm_andnot_si128(
-                    _mm_and_si128(eqb(v, 0xE4), eqb(b2, 0xB7)),
-                    _mm_and_si128(uge(v, 0xE4), ule(v, 0xE9)),
+            let iscjk = lane::and(lane::uge(v, 0xE3), lane::ule(v, 0xED));
+            if lane::any(iscjk) {
+                let han = lane::andnot(
+                    lane::and(lane::eqb(v, 0xE4), lane::eqb(b2, 0xB7)),
+                    lane::and(lane::uge(v, 0xE4), lane::ule(v, 0xE9)),
                 );
-                let hg = _mm_or_si128(
-                    _mm_or_si128(
-                        _mm_and_si128(uge(v, 0xEB), ule(v, 0xEC)),
-                        _mm_and_si128(eqb(v, 0xEA), uge(b2, 0xB0)),
+                let hg = lane::or(
+                    lane::or(
+                        lane::and(lane::uge(v, 0xEB), lane::ule(v, 0xEC)),
+                        lane::and(lane::eqb(v, 0xEA), lane::uge(b2, 0xB0)),
                     ),
-                    _mm_and_si128(eqb(v, 0xED), ule(b2, 0x9D)),
+                    lane::and(lane::eqb(v, 0xED), lane::ule(b2, 0x9D)),
                 );
-                let e1 = _mm_and_si128(eqb(b2, 0x81), eqb(b3, 0x80));
-                let e2 = _mm_and_si128(
-                    eqb(b2, 0x82),
-                    _mm_or_si128(_mm_and_si128(uge(b3, 0x97), ule(b3, 0x9C)), eqb(b3, 0xA0)),
+                let e1 = lane::and(lane::eqb(b2, 0x81), lane::eqb(b3, 0x80));
+                let e2 = lane::and(
+                    lane::eqb(b2, 0x82),
+                    lane::or(
+                        lane::and(lane::uge(b3, 0x97), lane::ule(b3, 0x9C)),
+                        lane::eqb(b3, 0xA0),
+                    ),
                 );
-                let e3 = _mm_and_si128(eqb(b2, 0x83), eqb(b3, 0xBB));
-                let kana = _mm_andnot_si128(
-                    _mm_or_si128(_mm_or_si128(e1, e2), e3),
-                    _mm_and_si128(eqb(v, 0xE3), _mm_and_si128(uge(b2, 0x81), ule(b2, 0x83))),
+                let e3 = lane::and(lane::eqb(b2, 0x83), lane::eqb(b3, 0xBB));
+                let kana = lane::andnot(
+                    lane::or(lane::or(e1, e2), e3),
+                    lane::and(
+                        lane::eqb(v, 0xE3),
+                        lane::and(lane::uge(b2, 0x81), lane::ule(b2, 0x83)),
+                    ),
                 );
-                let cjkl = _mm_or_si128(_mm_or_si128(han, hg), kana);
-                out = _mm_blendv_epi8(out, _mm_set1_epi8(CJK_TAG as i8), cjkl);
+                let cjkl = lane::or(lane::or(han, hg), kana);
+                out = lane::blend(out, lane::splat(CJK_TAG as i8), cjkl);
                 // Han carries the Script=Han refinement; Hangul and Kana stay plain caseless
                 // letters. `han` is a subset of `cjkl` and disjoint from the other two.
-                out = _mm_blendv_epi8(out, _mm_set1_epi8(HAN_TAG as i8), han);
-                res = _mm_or_si128(res, cjkl);
+                out = lane::blend(out, lane::splat(HAN_TAG as i8), han);
+                res = lane::or(res, cjkl);
             }
 
-            let is3 = _mm_andnot_si128(res, _mm_and_si128(uge(v, 0xE0), ule(v, 0xEF)));
-            if any(is3) {
-                let sel = _mm_or_si128(
-                    _mm_slli_epi16::<6>(_mm_and_si128(b2, _mm_set1_epi8(1))),
-                    _mm_and_si128(b3, _mm_set1_epi8(0x3F)),
+            let is3 = lane::andnot(res, lane::and(lane::uge(v, 0xE0), lane::ule(v, 0xEF)));
+            if lane::any(is3) {
+                let sel = lane::or(
+                    lane::shl16::<6>(lane::and(b2, lane::splat(1))),
+                    lane::and(b3, lane::splat(0x3F)),
                 );
-                let vp = _mm_and_si128(_mm_srli_epi16::<1>(b2), _mm_set1_epi8(0x7F));
-                let mut c3 = _mm_set1_epi8(MB as i8);
+                let vp = lane::and(lane::shr16::<1>(b2), lane::splat(0x7F));
+                let mut c3 = lane::splat(MB as i8);
                 let mut rem = is3;
-                while any(rem) {
-                    let lead = hmin(_mm_blendv_epi8(ff, v, rem));
-                    let ll = _mm_and_si128(rem, eqb(v, lead));
-                    let pr = hmin(_mm_blendv_epi8(ff, vp, ll));
-                    let gp = _mm_and_si128(ll, _mm_cmpeq_epi8(vp, _mm_set1_epi8(pr as i8)));
+                while lane::any(rem) {
+                    let lead = lane::hmin(lane::blend(ff, v, rem));
+                    let ll = lane::and(rem, lane::eqb(v, lead));
+                    let pr = lane::hmin(lane::blend(ff, vp, ll));
+                    let gp = lane::and(ll, lane::eq(vp, lane::splat(pr as i8)));
                     let idx = (lead - 0xE0) as usize * 32 + (pr & 0x1F) as usize;
                     let k = tb.fast3_uni[idx];
                     let cl = if k != 0xFF {
-                        _mm_set1_epi8(k as i8)
+                        lane::splat(k as i8)
                     } else {
                         let (lo, hi) = &tb.fast3_mixed[tb.fast3_slot[idx] as usize];
                         $lut128(lo, hi, sel)
                     };
-                    c3 = _mm_blendv_epi8(c3, cl, gp);
-                    rem = _mm_andnot_si128(gp, rem);
+                    c3 = lane::blend(c3, cl, gp);
+                    rem = lane::andnot(gp, rem);
                 }
-                out = _mm_blendv_epi8(out, c3, is3);
-                res = _mm_or_si128(res, _mm_andnot_si128(eqb(c3, MB), is3));
+                out = lane::blend(out, c3, is3);
+                res = lane::or(res, lane::andnot(lane::eqb(c3, MB), is3));
             }
 
-            let leadmb = _mm_andnot_si128(res, uge(v, 0xC0));
-            out = _mm_blendv_epi8(out, _mm_set1_epi8(MB as i8), leadmb);
-            let cont = _mm_cmpeq_epi8(
-                _mm_and_si128(v, _mm_set1_epi8(0xC0u8 as i8)),
-                _mm_set1_epi8(0x80u8 as i8),
+            let leadmb = lane::andnot(res, lane::uge(v, 0xC0));
+            out = lane::blend(out, lane::splat(MB as i8), leadmb);
+            let cont = lane::eq(
+                lane::and(v, lane::splat(0xC0u8 as i8)),
+                lane::splat(0x80u8 as i8),
             );
-            out = _mm_blendv_epi8(out, _mm_set1_epi8(CONT as i8), cont);
-            if any(eqb(out, MB)) {
+            out = lane::blend(out, lane::splat(CONT as i8), cont);
+            if lane::any(lane::eqb(out, MB)) {
                 mb_seen = true;
             }
-            _mm_storeu_si128(tags.as_mut_ptr().add(i) as *mut __m128i, out);
-            i += 16;
+            lane::store(tags.as_mut_ptr().add(i).cast(), out);
+            i += lane::LANES;
         }
         while i < n {
             let b = text[i];
@@ -327,7 +447,7 @@ macro_rules! x86_body {
 #[target_feature(enable = "ssse3,sse4.1")]
 #[allow(non_snake_case)]
 unsafe fn classify_x86_128(text: &[u8], tags: &mut [u8]) {
-    x86_body!(text, tags, lut128, lut256)
+    x86_body!(text, tags, narrow, lut128, lut256)
 }
 
 /// AVX-512 VBMI path — `vpermb` native 64-entry lookups (128 = 2 vpermb, 256 = 4), far fewer ops than
@@ -335,5 +455,37 @@ unsafe fn classify_x86_128(text: &[u8], tags: &mut [u8]) {
 #[target_feature(enable = "avx512vbmi,avx512bw,avx512vl")]
 #[allow(non_snake_case)]
 unsafe fn classify_avx512(text: &[u8], tags: &mut [u8]) {
-    x86_body!(text, tags, lut128_512, lut256_512)
+    x86_body!(text, tags, narrow, lut128_512, lut256_512)
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn classify_avx2(text: &[u8], tags: &mut [u8]) {
+    x86_body!(text, tags, wide, wide::lut128, wide::lut256)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn avx2_matches_scalar_at_vector_edges() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // Walk multibyte inputs across the 128-bit lane boundary, the 32-byte
+        // vector boundary and the final two bytes reserved for lookahead.
+        for ch in ['é', 'ٌ', '。', 'ぎ', '\u{3097}', '中', '한', '𠮷'] {
+            for offset in 0..32 {
+                for tail in [0, 1, 2, 15, 16, 31, 32, 34] {
+                    let text = format!("{}{}{}", "A".repeat(32 + offset), ch, "z".repeat(tail));
+                    let mut expected = vec![0; text.len()];
+                    let mut output = vec![0xa5; text.len() + 2];
+                    classify_scalar(text.as_bytes(), &mut expected);
+                    // SAFETY: AVX2 is available and the output slice has one tag per input byte.
+                    unsafe { classify_avx2(text.as_bytes(), &mut output[1..1 + text.len()]) };
+                    assert_eq!(&output[1..1 + text.len()], expected);
+                    assert_eq!((output[0], output[text.len() + 1]), (0xa5, 0xa5));
+                }
+            }
+        }
+    }
 }

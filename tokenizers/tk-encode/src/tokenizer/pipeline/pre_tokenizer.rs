@@ -14,7 +14,7 @@ use crate::pre_tokenizers::{
 };
 use crate::tokenizer::{Result, SplitDelimiterBehavior};
 use bitcannon::Span;
-use bitcannon::classify::classify;
+use bitcannon::classify::Classifier;
 
 /// Range-based pre-tokenization: yields spans into the input rather than owned
 /// substrings, so the pipeline can pre-tokenize without allocating.
@@ -86,6 +86,7 @@ impl<'a> PreTokens<'a> {
 /// The working buffers a [`PreTokenize`] impl needs to split a text into pre-tokens.
 #[derive(Default)]
 pub struct PreTokenizerScratch {
+    classifier: Classifier,
     /// One [`bitcannon`] atom tag per input byte, what [`bitcannon::classify::classify`] writes
     /// and the grammars read.
     tags: Vec<u8>,
@@ -105,7 +106,7 @@ pub struct PreTokenizerScratch {
 
 impl PreTokenizerScratch {
     /// Run `fsm` over `bytes` and append the spans it cut to `out`, for an FSM that scans the bytes
-    /// itself and so has no use for the atom tags. Skips the [`classify`]
+    /// itself and so has no use for the atom tags. Skips the classifier.
     pub(crate) fn split_on_bytes(
         &mut self,
         bytes: &[u8],
@@ -150,7 +151,7 @@ impl PreTokenizerScratch {
             flags.resize(words, 0);
             later.resize(2 * words, 0);
         }
-        classify(bytes, &mut tags[..n]);
+        self.classifier.classify(bytes, &mut tags[..n]);
         let base = out.len();
         out.reserve(n + 1);
         // SAFETY: `reserve` covers the splitter's worst case of one

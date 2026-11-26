@@ -119,37 +119,59 @@ pub const CONT: u8 = Atom::Cont as u8;
 ))]
 pub(crate) const MB: u8 = Atom::MultiByte as u8;
 
-/// Classify `text` under scheme `S` into `tags` (`tags.len() == text.len()`) — the single arch
-/// dispatcher. aarch64: NEON at compile time (baseline). x86_64: AVX-512 VBMI → SSE4.1 → scalar,
-/// runtime-detected. wasm32 with `simd128`: SIMD128. Everything else: the portable scalar walk. All
-/// paths produce the identical stream.
+/// A byte classifier with the CPU-specific implementation selected at construction.
+#[derive(Clone, Copy)]
+pub struct Classifier {
+    #[cfg(target_arch = "x86_64")]
+    kernel: unsafe fn(&[u8], &mut [u8]),
+}
+
+impl Default for Classifier {
+    fn default() -> Self {
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            kernel: avx::kernel(),
+        }
+    }
+}
+
+impl Classifier {
+    /// Write one atom tag per input byte. `tags` must have at least `text.len()` bytes.
+    #[inline]
+    pub fn classify(&self, text: &[u8], tags: &mut [u8]) {
+        // Every SIMD kernel writes full vectors through a raw pointer.
+        assert!(
+            tags.len() >= text.len(),
+            "bitcannon::classify: `tags` shorter than `text`"
+        );
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `tags.len() >= text.len()` (asserted above); NEON vld1q/vst1q are alignment-free.
+        unsafe {
+            neon::classify_neon(text, tags)
+        }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: construction selected a supported kernel and the output was checked above.
+        unsafe {
+            (self.kernel)(text, tags)
+        };
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        // SAFETY: `tags.len() >= text.len()` (asserted above); wasm v128 load/store are alignment-free.
+        unsafe {
+            wasm::classify_wasm(text, tags)
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        classify_scalar(text, tags);
+    }
+}
+
+/// Classify using the host CPU's selected implementation.
 #[inline]
 pub fn classify(text: &[u8], tags: &mut [u8]) {
-    // Hard assert (not debug): the SIMD kernels do raw 16-byte stores into `tags` for full chunks, so a
-    // short `tags` is out-of-bounds UB in release — reject it here. This is the sole entry point, so the
-    // check guards every arch path below.
-    assert!(
-        tags.len() >= text.len(),
-        "bitcannon::classify: `tags` shorter than `text`"
-    );
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: `tags.len() >= text.len()` (asserted above); NEON vld1q/vst1q are alignment-free.
-    unsafe {
-        neon::classify_neon(text, tags)
-    }
-    #[cfg(target_arch = "x86_64")]
-    avx::dispatch(text, tags);
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    // SAFETY: `tags.len() >= text.len()` (asserted above); wasm v128 load/store are alignment-free.
-    unsafe {
-        wasm::classify_wasm(text, tags)
-    }
-    #[cfg(not(any(
-        target_arch = "aarch64",
-        target_arch = "x86_64",
-        all(target_arch = "wasm32", target_feature = "simd128")
-    )))]
-    classify_scalar(text, tags);
+    Classifier::default().classify(text, tags)
 }
 
 /// The shared scalar walk loop. One forward pass; per char-start calls `ATOM_TABLES.classify_char`,
