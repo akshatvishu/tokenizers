@@ -410,6 +410,16 @@ macro_rules! x86_body {
             lane::store(tags.as_mut_ptr().add(i).cast(), out);
             i += lane::LANES;
         }
+        // The wide loop can leave 32 or 33 bytes. An all-ASCII vector needs no
+        // lookahead, so its input load and tag store both fit in those 32 bytes.
+        if lane::LANES == 32 && n - i >= lane::LANES {
+            let v = lane::load(text.as_ptr().add(i).cast());
+            if lane::sign_bits(v) == 0 {
+                let out = $lut128(&tb.ascii_lo, &tb.ascii_hi, v);
+                lane::store(tags.as_mut_ptr().add(i).cast(), out);
+                i += lane::LANES;
+            }
+        }
         while i < n {
             let b = text[i];
             if b & 0xC0 == 0x80 {
@@ -466,6 +476,24 @@ unsafe fn classify_avx2(text: &[u8], tags: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn avx2_ascii_tails_match_scalar() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for len in [31, 32, 33, 34, 63, 64, 65, 66, 128] {
+            let text: Vec<u8> = (0..len).map(|i| ((i * 13) % 128) as u8).collect();
+            let mut expected = vec![0; len];
+            let mut output = vec![0xa5; len + 2];
+            classify_scalar(&text, &mut expected);
+            // SAFETY: AVX2 is available and the output slice holds one tag per byte.
+            unsafe { classify_avx2(&text, &mut output[1..=len]) };
+            assert_eq!(&output[1..=len], expected);
+            assert_eq!((output[0], output[len + 1]), (0xa5, 0xa5));
+        }
+    }
+
     #[test]
     fn avx2_matches_scalar_at_vector_edges() {
         if !std::is_x86_feature_detected!("avx2") {
