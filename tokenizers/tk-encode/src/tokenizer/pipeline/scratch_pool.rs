@@ -1,9 +1,6 @@
-use std::{
-    mem,
-    sync::{
-        Mutex, PoisonError,
-        atomic::{AtomicUsize, Ordering},
-    },
+use std::sync::{
+    Mutex, PoisonError,
+    atomic::{AtomicUsize, Ordering},
 };
 
 use bitcannon::Span;
@@ -71,7 +68,7 @@ impl ScratchPool {
             taken = self.take_from_another(shard);
         }
         ScratchGuard {
-            scratch: taken.unwrap_or_else(init),
+            scratch: Some(taken.unwrap_or_else(init)),
             pool: self,
             shard,
         }
@@ -102,7 +99,8 @@ impl ScratchPool {
 /// get reused by a later call to [`Tokenizer::encode`].
 ///
 pub(super) struct ScratchGuard<'a> {
-    scratch: EncodeScratch,
+    // Present until Drop transfers it back to the pool without constructing a replacement.
+    scratch: Option<EncodeScratch>,
     pool: &'a ScratchPool,
     /// Which sub-pool to return the scratch to; a borrowed scratch stays with the borrower.
     shard: usize,
@@ -110,9 +108,7 @@ pub(super) struct ScratchGuard<'a> {
 
 impl Drop for ScratchGuard<'_> {
     fn drop(&mut self) {
-        // Steals the scratch buffer from self, replaces it with ModelScratch::default()
-        let scratch = mem::take(&mut self.scratch);
-        // Push the scratch back in the pool
+        let scratch = self.scratch.take().expect("live guard owns its scratch");
         self.pool.0[self.shard]
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -123,13 +119,13 @@ impl Drop for ScratchGuard<'_> {
 impl std::ops::Deref for ScratchGuard<'_> {
     type Target = EncodeScratch;
     fn deref(&self) -> &EncodeScratch {
-        &self.scratch
+        self.scratch.as_ref().expect("live guard owns its scratch")
     }
 }
 
 impl std::ops::DerefMut for ScratchGuard<'_> {
     fn deref_mut(&mut self) -> &mut EncodeScratch {
-        &mut self.scratch
+        self.scratch.as_mut().expect("live guard owns its scratch")
     }
 }
 
