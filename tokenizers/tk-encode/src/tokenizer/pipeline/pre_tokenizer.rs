@@ -103,6 +103,15 @@ pub struct PreTokenizerScratch {
     pub(super) pair: [Vec<Span>; 2],
 }
 
+// Splitters accept a typed slice, so all its slots must be initialized before the call.
+// Keep the high-water mark to avoid filling the same slots on every split.
+fn initialized_spans(spans: &mut Vec<Span>, len: usize) -> &mut [Span] {
+    if spans.len() < len {
+        spans.resize(len, Span::default());
+    }
+    &mut spans[..len]
+}
+
 impl PreTokenizerScratch {
     /// Run `fsm` over `bytes` and append the spans it cut to `out`, for an FSM that scans the bytes
     /// itself and so has no use for the atom tags. Skips the [`classify`]
@@ -112,12 +121,8 @@ impl PreTokenizerScratch {
         fsm: impl FnOnce(&[u8], &mut [Span]) -> usize,
         out: &mut Vec<Span>,
     ) {
-        let n = bytes.len();
-        let spans = &mut self.spans;
-        if spans.len() < n + 1 {
-            spans.resize(n + 1, Span::default());
-        }
-        let k = fsm(bytes, &mut spans[..n + 1]);
+        let spans = initialized_spans(&mut self.spans, bytes.len() + 1);
+        let k = fsm(bytes, spans);
         out.extend_from_slice(&spans[..k]);
     }
 
@@ -136,6 +141,7 @@ impl PreTokenizerScratch {
         }
         let Self {
             tags,
+            spans,
             starts,
             flags,
             later,
@@ -151,23 +157,16 @@ impl PreTokenizerScratch {
             later.resize(2 * words, 0);
         }
         classify(bytes, &mut tags[..n]);
-        let base = out.len();
-        out.reserve(n + 1);
-        // SAFETY: `reserve` covers the splitter's worst case of one
-        // span per byte plus one, `Span` has no drop glue, and `set_len` counts only what was written.
-        let k = unsafe {
-            split(
-                bytes,
-                &tags[..n],
-                &mut starts[..words],
-                &mut flags[..words],
-                &mut later[..2 * words],
-                std::slice::from_raw_parts_mut(out.as_mut_ptr().add(base), n + 1),
-            )
-        };
-        debug_assert!(k <= n + 1);
-        // SAFETY: the splitter wrote `k <= n + 1` spans from `base`.
-        unsafe { out.set_len(base + k) };
+        let spans = initialized_spans(spans, n + 1);
+        let k = split(
+            bytes,
+            &tags[..n],
+            &mut starts[..words],
+            &mut flags[..words],
+            &mut later[..2 * words],
+            spans,
+        );
+        out.extend_from_slice(&spans[..k]);
     }
 
     /// Take the sequence's two buffers, leaving empty ones behind.
@@ -483,6 +482,32 @@ mod tests {
     use super::*;
     use crate::pre_tokenizers::split::SplitPattern;
     use crate::utils::byte_level::GPT2_REGEX_STR;
+
+    #[test]
+    fn bit_split_appends_only_the_emitted_spans() {
+        let mut scratch = PreTokenizerScratch::default();
+        let prefix = Span::new(8, 9);
+        let mut out = vec![prefix];
+
+        scratch.split_on_bits(
+            b"abc",
+            |_, _, _, _, _, slots| {
+                assert_eq!(slots, &[Span::default(); 4]);
+                slots[..2].copy_from_slice(&[Span::new(0, 1), Span::new(1, 3)]);
+                2
+            },
+            &mut out,
+        );
+        scratch.split_on_bits(
+            b"x",
+            |_, _, _, _, _, slots| {
+                assert_eq!(slots.len(), 2);
+                0
+            },
+            &mut out,
+        );
+        assert_eq!(out, [prefix, Span::new(0, 1), Span::new(1, 3)]);
+    }
 
     fn variant_name(pre_tokenizer: &PreTokenizer) -> &'static str {
         match pre_tokenizer {
