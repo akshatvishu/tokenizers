@@ -136,7 +136,11 @@ impl Default for Classifier {
 }
 
 impl Classifier {
-    /// Write one atom tag per input byte. `tags` must have at least `text.len()` bytes.
+    /// Write one atom tag per byte of `text` into `tags`. The input must be valid UTF-8.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `tags` is shorter than `text`. A truncated UTF-8 sequence can also cause a panic.
     #[inline]
     pub fn classify(&self, text: &[u8], tags: &mut [u8]) {
         // Every SIMD kernel writes full vectors through a raw pointer.
@@ -169,6 +173,7 @@ impl Classifier {
 }
 
 /// Classify using the host CPU's selected implementation.
+/// See [`Classifier::classify`] for input and buffer requirements and panic conditions.
 #[inline]
 pub fn classify(text: &[u8], tags: &mut [u8]) {
     Classifier::default().classify(text, tags)

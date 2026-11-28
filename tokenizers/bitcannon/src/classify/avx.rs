@@ -499,12 +499,14 @@ mod tests {
         if !std::is_x86_feature_detected!("avx2") {
             return;
         }
+        // At offset zero, each 16-byte half contains a different two-byte and three-byte group.
+        let mixed = "é€01234567890شअ";
         // Walk multibyte inputs across the 128-bit lane boundary, the 32-byte
         // vector boundary and the final two bytes reserved for lookahead.
-        for ch in ['é', 'ٌ', '。', 'ぎ', '\u{3097}', '中', '한', '𠮷'] {
+        for sample in ["é", "ٌ", "。", "ぎ", "\u{3097}", "中", "한", "𠮷", mixed] {
             for offset in 0..32 {
                 for tail in [0, 1, 2, 15, 16, 31, 32, 34] {
-                    let text = format!("{}{}{}", "A".repeat(32 + offset), ch, "z".repeat(tail));
+                    let text = format!("{}{sample}{}", "A".repeat(32 + offset), "z".repeat(tail));
                     let mut expected = vec![0; text.len()];
                     let mut output = vec![0xa5; text.len() + 2];
                     classify_scalar(text.as_bytes(), &mut expected);
